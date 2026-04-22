@@ -1,0 +1,824 @@
+//+------------------------------------------------------------------+
+//|                                     ScalpingPriceActionEA.mq5    |
+//|    Scalping Price Action — M5 / M15 — Risk 3%, RR 1:5, +15%     |
+//|    v2 : BE à RR 1:1, SL élargi, 1 trade max, risque sur solde    |
+//+------------------------------------------------------------------+
+#property copyright "2026"
+#property version   "2.00"
+#property strict
+#property description "Scalping price action v2 avec breakeven"
+
+#include <Trade\Trade.mqh>
+#include <Trade\PositionInfo.mqh>
+#include <Trade\SymbolInfo.mqh>
+#include <Trade\DealInfo.mqh>
+
+//=====================================================================
+// INPUTS
+//=====================================================================
+input group "=== Gestion du risque ==="
+input double InpRiskPercent     = 3.0;         // Risque par trade (% du SOLDE)
+input double InpRRRatio         = 5.0;         // Ratio Risk/Reward (TP = SL * RR)
+input long   InpMagic           = 20260327;    // Magic number
+input int    InpSlippagePoints  = 3;           // Slippage max (points)
+input int    InpMaxRetries      = 3;           // Retry max sur requote
+
+input group "=== Breakeven & protections ==="
+input bool   InpBEEnabled       = true;        // Activer breakeven à RR 1:1
+input double InpBETriggerR      = 1.0;         // Déclencher à X*R (1.0 = RR 1:1)
+input double InpBEBufferPips    = 0.0;         // Buffer (0 = pile au prix d'entrée)
+
+input group "=== Filtres ==="
+input double InpMaxSpreadPips   = 2.0;         // Spread max (pips)
+input int    InpATRPeriod       = 14;          // Période ATR
+input double InpATRMinPips      = 2.0;         // ATR min en pips
+input int    InpEMATrendPeriod  = 50;          // EMA trend filter (M15)
+input int    InpNewsBlockMin    = 30;          // Blocage news (min avant/après)
+
+input group "=== Stratégie ==="
+input int    InpSwingLookback   = 100;         // Bougies analysées
+input int    InpSwingBars       = 3;           // Force swing
+input double InpFibMin          = 0.618;       // Fibo min
+input double InpFibMax          = 0.786;       // Fibo max
+input double InpATRSLMargin     = 1.5;         // Marge SL (x ATR) - élargi vs v1
+input int    InpSRProximityPips = 5;           // Proximité S/R (pips)
+input int    InpTrendlineTouch  = 3;           // Nb swings mini trendline
+
+//=====================================================================
+// GLOBALS
+//=====================================================================
+CTrade        trade;
+CPositionInfo posInfo;
+CSymbolInfo   symInfo;
+CDealInfo     dealInfo;
+
+int    gAtrHandleM5  = INVALID_HANDLE;
+int    gEmaHandleM15 = INVALID_HANDLE;
+
+double gPoint;
+double gPipSize;
+int    gDigits;
+
+string gLastTradeResult = "Aucun";
+double gLastTradeProfit = 0.0;
+ulong  gLastDealProcessed = 0;
+
+struct SwingPoint
+{
+   datetime time;
+   double   price;
+   int      index;
+   bool     isHigh;
+};
+
+enum SignalType
+{
+   SIGNAL_NONE         = 0,
+   SIGNAL_BASIC        = 1,
+   SIGNAL_BOS          = 2,
+   SIGNAL_CHARTPATTERN = 3
+};
+
+struct TradeSignal
+{
+   bool       valid;
+   bool       isBuy;
+   double     entry;
+   double     sl;
+   double     tp;
+   SignalType priority;
+   string     reason;
+};
+
+//=====================================================================
+// INIT / DEINIT
+//=====================================================================
+int OnInit()
+{
+   if(!symInfo.Name(_Symbol)) return INIT_FAILED;
+   symInfo.RefreshRates();
+
+   gDigits  = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   gPoint   = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   gPipSize = (gDigits == 3 || gDigits == 5) ? gPoint * 10.0 : gPoint;
+
+   gAtrHandleM5  = iATR(_Symbol, PERIOD_M5, InpATRPeriod);
+   gEmaHandleM15 = iMA(_Symbol, PERIOD_M15, InpEMATrendPeriod, 0, MODE_EMA, PRICE_CLOSE);
+
+   if(gAtrHandleM5 == INVALID_HANDLE || gEmaHandleM15 == INVALID_HANDLE)
+   {
+      Print("Erreur handles indicateurs");
+      return INIT_FAILED;
+   }
+
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(InpSlippagePoints);
+   trade.SetTypeFillingBySymbol(_Symbol);
+   trade.LogLevel(LOG_LEVEL_ERRORS);
+
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   if(gAtrHandleM5  != INVALID_HANDLE) IndicatorRelease(gAtrHandleM5);
+   if(gEmaHandleM15 != INVALID_HANDLE) IndicatorRelease(gEmaHandleM15);
+   Comment("");
+}
+
+//=====================================================================
+// ONTICK
+//=====================================================================
+void OnTick()
+{
+   UpdateLastClosedTrade();
+   ManageBreakeven();       // <-- gestion BE à chaque tick (pas attendu nouvelle bougie)
+   DisplayInfo();
+
+   // Throttle: 1 analyse / nouvelle bougie M5
+   static datetime lastBar = 0;
+   datetime cur = iTime(_Symbol, PERIOD_M5, 0);
+   if(cur == lastBar) return;
+   lastBar = cur;
+
+   // Anti double-trade: si une position EA existe déjà, on n'ouvre rien
+   if(HasOpenPosition()) return;
+
+   if(!SpreadOK())      return;
+   if(!ATRFilterOK())   return;
+   if(IsNewsBlackout()) return;
+
+   TradeSignal sig;
+   sig.valid = false;
+   sig.priority = SIGNAL_NONE;
+
+   if(!FindBestSignal(sig)) return;
+   if(!sig.valid)           return;
+   if(!HasConfirmationCandle(sig.isBuy)) return;
+
+   OpenSignal(sig);
+}
+
+//=====================================================================
+// ANTI DOUBLE-TRADE
+//=====================================================================
+bool HasOpenPosition()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() == _Symbol && posInfo.Magic() == InpMagic)
+         return true;
+   }
+   return false;
+}
+
+//=====================================================================
+// BREAKEVEN (SL -> prix d'entrée quand RR 1:1 atteint)
+//=====================================================================
+void ManageBreakeven()
+{
+   if(!InpBEEnabled) return;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol || posInfo.Magic() != InpMagic) continue;
+
+      double entry = posInfo.PriceOpen();
+      double sl    = posInfo.StopLoss();
+      double tp    = posInfo.TakeProfit();
+      if(sl <= 0) continue;
+
+      double riskDist = MathAbs(entry - sl);
+      if(riskDist <= 0) continue;
+
+      bool   isBuy    = (posInfo.PositionType() == POSITION_TYPE_BUY);
+      symInfo.RefreshRates();
+      double curPrice = isBuy ? symInfo.Bid() : symInfo.Ask();
+      double profitDist = isBuy ? (curPrice - entry) : (entry - curPrice);
+
+      // Profit atteint X*R ?
+      if(profitDist < InpBETriggerR * riskDist) continue;
+
+      double buffer = InpBEBufferPips * gPipSize;
+      double newSL  = isBuy ? (entry + buffer) : (entry - buffer);
+      newSL = NormalizeDouble(newSL, gDigits);
+
+      // Ne déplacer que si c'est une amélioration (évite de l'appeler en boucle)
+      bool better = isBuy ? (newSL > sl + gPoint) : (newSL < sl - gPoint);
+      if(!better) continue;
+
+      // Respect stops level broker
+      long stopsPts = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      double minDist = stopsPts * gPoint;
+      double distToPrice = MathAbs(curPrice - newSL);
+      if(distToPrice < minDist) continue;
+
+      if(!trade.PositionModify(posInfo.Ticket(), newSL, tp))
+         Print("BE échec ticket=", posInfo.Ticket(), " ", trade.ResultRetcodeDescription());
+      else
+         Print("BE activé ticket=", posInfo.Ticket(), " SL -> ", newSL);
+   }
+}
+
+//=====================================================================
+// FILTRES
+//=====================================================================
+bool SpreadOK()
+{
+   long spreadPts = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   double pips = (double)spreadPts * gPoint / gPipSize;
+   return (pips <= InpMaxSpreadPips);
+}
+
+bool ATRFilterOK()
+{
+   double a[];
+   if(CopyBuffer(gAtrHandleM5, 0, 0, 1, a) <= 0) return false;
+   return (a[0] / gPipSize >= InpATRMinPips);
+}
+
+double CurrentATRM5()
+{
+   double a[];
+   if(CopyBuffer(gAtrHandleM5, 0, 0, 1, a) <= 0) return 0.0;
+   return a[0];
+}
+
+bool IsNewsBlackout()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime dt; TimeToStruct(now, dt);
+
+   struct NW { int dow; int h; int m; };
+   NW news[] = {
+      {5, 12, 30}, {5, 13, 30},
+      {4, 11, 45}, {4, 12, 15}, {4, 12, 45},
+      {3, 18,  0}, {3, 18, 30},
+      {2, 12, 30}, {3, 12, 30}
+   };
+
+   int now_m = dt.hour * 60 + dt.min;
+   for(int i = 0; i < ArraySize(news); i++)
+   {
+      if(news[i].dow != dt.day_of_week) continue;
+      int n_m = news[i].h * 60 + news[i].m;
+      if(MathAbs(now_m - n_m) <= InpNewsBlockMin) return true;
+   }
+   return false;
+}
+
+int TrendDirectionM15()
+{
+   double e[];
+   if(CopyBuffer(gEmaHandleM15, 0, 0, 1, e) <= 0) return 0;
+   double c = iClose(_Symbol, PERIOD_M15, 0);
+   if(c > e[0]) return +1;
+   if(c < e[0]) return -1;
+   return 0;
+}
+
+//=====================================================================
+// SWINGS
+//=====================================================================
+bool FindSwings(ENUM_TIMEFRAMES tf, int lookback, int strength,
+                SwingPoint &highs[], SwingPoint &lows[])
+{
+   ArrayResize(highs, 0);
+   ArrayResize(lows,  0);
+
+   int need = lookback + strength + 1;
+   if(Bars(_Symbol, tf) < need) return false;
+
+   double h[], l[];
+   datetime t[];
+   if(CopyHigh(_Symbol, tf, 0, need, h) <= 0) return false;
+   if(CopyLow (_Symbol, tf, 0, need, l) <= 0) return false;
+   if(CopyTime(_Symbol, tf, 0, need, t) <= 0) return false;
+   ArraySetAsSeries(h, true);
+   ArraySetAsSeries(l, true);
+   ArraySetAsSeries(t, true);
+
+   for(int i = strength; i < lookback; i++)
+   {
+      bool isH = true, isL = true;
+      for(int j = 1; j <= strength && (isH || isL); j++)
+      {
+         if(h[i] <= h[i-j] || h[i] <= h[i+j]) isH = false;
+         if(l[i] >= l[i-j] || l[i] >= l[i+j]) isL = false;
+      }
+      if(isH)
+      {
+         SwingPoint sp; sp.time = t[i]; sp.price = h[i]; sp.index = i; sp.isHigh = true;
+         int s = ArraySize(highs); ArrayResize(highs, s + 1); highs[s] = sp;
+      }
+      if(isL)
+      {
+         SwingPoint sp; sp.time = t[i]; sp.price = l[i]; sp.index = i; sp.isHigh = false;
+         int s = ArraySize(lows); ArrayResize(lows, s + 1); lows[s] = sp;
+      }
+   }
+   return (ArraySize(highs) > 0 && ArraySize(lows) > 0);
+}
+
+//=====================================================================
+// S/R HORIZONTAUX
+//=====================================================================
+bool NearHorizontalSupport(double price, const SwingPoint &lows[], double tolerance)
+{
+   int n = ArraySize(lows);
+   for(int i = 0; i < n; i++)
+   {
+      int touches = 1;
+      for(int j = i + 1; j < n; j++)
+         if(MathAbs(lows[j].price - lows[i].price) <= tolerance) touches++;
+      if(touches >= 2 && MathAbs(price - lows[i].price) <= tolerance) return true;
+   }
+   return false;
+}
+
+bool NearHorizontalResistance(double price, const SwingPoint &highs[], double tolerance)
+{
+   int n = ArraySize(highs);
+   for(int i = 0; i < n; i++)
+   {
+      int touches = 1;
+      for(int j = i + 1; j < n; j++)
+         if(MathAbs(highs[j].price - highs[i].price) <= tolerance) touches++;
+      if(touches >= 2 && MathAbs(price - highs[i].price) <= tolerance) return true;
+   }
+   return false;
+}
+
+//=====================================================================
+// BOS + RETEST
+//=====================================================================
+bool DetectBOSRetest(const SwingPoint &highs[], const SwingPoint &lows[],
+                     bool wantBull, double &brokenLevel, double tolerance)
+{
+   if(wantBull)
+   {
+      if(ArraySize(highs) < 1) return false;
+      double lastHigh = highs[0].price;
+      double c1 = iClose(_Symbol, PERIOD_M5, 1);
+      double c0 = iClose(_Symbol, PERIOD_M5, 0);
+      if(c1 <= lastHigh) return false;
+      if(MathAbs(c0 - lastHigh) <= tolerance && c0 >= lastHigh - tolerance)
+      {
+         brokenLevel = lastHigh;
+         return true;
+      }
+   }
+   else
+   {
+      if(ArraySize(lows) < 1) return false;
+      double lastLow = lows[0].price;
+      double c1 = iClose(_Symbol, PERIOD_M5, 1);
+      double c0 = iClose(_Symbol, PERIOD_M5, 0);
+      if(c1 >= lastLow) return false;
+      if(MathAbs(c0 - lastLow) <= tolerance && c0 <= lastLow + tolerance)
+      {
+         brokenLevel = lastLow;
+         return true;
+      }
+   }
+   return false;
+}
+
+//=====================================================================
+// TRENDLINES DYNAMIQUES
+//=====================================================================
+bool TrendlineValue(const SwingPoint &pts[], int minCount, int targetBarIndex, double &outValue)
+{
+   int n = ArraySize(pts);
+   if(n < minCount) return false;
+   double x1 = pts[2].index, y1 = pts[2].price;
+   double x2 = pts[0].index, y2 = pts[0].price;
+   if(x2 == x1) return false;
+   double slope = (y2 - y1) / (x2 - x1);
+   outValue = y2 + slope * (targetBarIndex - x2);
+   return true;
+}
+
+bool NearDynamicSupport(const SwingPoint &lows[], double price, double tolerance)
+{
+   double v;
+   if(!TrendlineValue(lows, InpTrendlineTouch, 0, v)) return false;
+   return (MathAbs(price - v) <= tolerance && price >= v - tolerance);
+}
+
+bool NearDynamicResistance(const SwingPoint &highs[], double price, double tolerance)
+{
+   double v;
+   if(!TrendlineValue(highs, InpTrendlineTouch, 0, v)) return false;
+   return (MathAbs(price - v) <= tolerance && price <= v + tolerance);
+}
+
+//=====================================================================
+// FIBONACCI
+//=====================================================================
+bool FindLastSignificantSwing(const SwingPoint &highs[], const SwingPoint &lows[],
+                              double &swingHigh, double &swingLow, bool &swingIsBull)
+{
+   if(ArraySize(highs) < 1 || ArraySize(lows) < 1) return false;
+   bool hIsMoreRecent = (highs[0].index <= lows[0].index);
+   swingHigh = highs[0].price;
+   swingLow  = lows[0].price;
+   swingIsBull = hIsMoreRecent;
+   return true;
+}
+
+bool InFibGoldenZone(double price, double swingHigh, double swingLow, bool bullSwing)
+{
+   double range = swingHigh - swingLow;
+   if(range <= 0) return false;
+   double lo, hi;
+   if(bullSwing)
+   {
+      hi = swingHigh - InpFibMin * range;
+      lo = swingHigh - InpFibMax * range;
+   }
+   else
+   {
+      lo = swingLow + InpFibMin * range;
+      hi = swingLow + InpFibMax * range;
+   }
+   double z1 = MathMin(lo, hi), z2 = MathMax(lo, hi);
+   return (price >= z1 && price <= z2);
+}
+
+//=====================================================================
+// PATTERNS CHARTISTES
+//=====================================================================
+bool DoubleTop(const SwingPoint &highs[], double tol)
+{
+   if(ArraySize(highs) < 2) return false;
+   return (MathAbs(highs[0].price - highs[1].price) <= tol);
+}
+bool DoubleBottom(const SwingPoint &lows[], double tol)
+{
+   if(ArraySize(lows) < 2) return false;
+   return (MathAbs(lows[0].price - lows[1].price) <= tol);
+}
+bool HeadShoulders(const SwingPoint &highs[], double tol)
+{
+   if(ArraySize(highs) < 3) return false;
+   double sd = highs[0].price, hd = highs[1].price, sg = highs[2].price;
+   return (hd > sg && hd > sd && MathAbs(sg - sd) <= tol * 2.0);
+}
+bool InverseHeadShoulders(const SwingPoint &lows[], double tol)
+{
+   if(ArraySize(lows) < 3) return false;
+   double sd = lows[0].price, td = lows[1].price, sg = lows[2].price;
+   return (td < sg && td < sd && MathAbs(sg - sd) <= tol * 2.0);
+}
+bool TriangleAscending(const SwingPoint &highs[], const SwingPoint &lows[], double tol)
+{
+   if(ArraySize(highs) < 2 || ArraySize(lows) < 2) return false;
+   return (MathAbs(highs[0].price - highs[1].price) <= tol && lows[0].price > lows[1].price);
+}
+bool TriangleDescending(const SwingPoint &highs[], const SwingPoint &lows[], double tol)
+{
+   if(ArraySize(highs) < 2 || ArraySize(lows) < 2) return false;
+   return (MathAbs(lows[0].price - lows[1].price) <= tol && highs[0].price < highs[1].price);
+}
+bool TriangleSymmetric(const SwingPoint &highs[], const SwingPoint &lows[])
+{
+   if(ArraySize(highs) < 2 || ArraySize(lows) < 2) return false;
+   return (highs[0].price < highs[1].price && lows[0].price > lows[1].price);
+}
+bool FlagBull(const SwingPoint &highs[], const SwingPoint &lows[])
+{
+   if(ArraySize(highs) < 2 || ArraySize(lows) < 2) return false;
+   return (highs[0].price < highs[1].price && lows[0].price < lows[1].price);
+}
+bool FlagBear(const SwingPoint &highs[], const SwingPoint &lows[])
+{
+   if(ArraySize(highs) < 2 || ArraySize(lows) < 2) return false;
+   return (highs[0].price > highs[1].price && lows[0].price > lows[1].price);
+}
+
+//=====================================================================
+// BOUGIES DE CONFIRMATION
+//=====================================================================
+bool HasConfirmationCandle(bool isBuy)
+{
+   double o1 = iOpen(_Symbol,  PERIOD_M5, 1);
+   double c1 = iClose(_Symbol, PERIOD_M5, 1);
+   double h1 = iHigh(_Symbol,  PERIOD_M5, 1);
+   double l1 = iLow(_Symbol,   PERIOD_M5, 1);
+   double o2 = iOpen(_Symbol,  PERIOD_M5, 2);
+   double c2 = iClose(_Symbol, PERIOD_M5, 2);
+   double h2 = iHigh(_Symbol,  PERIOD_M5, 2);
+   double l2 = iLow(_Symbol,   PERIOD_M5, 2);
+
+   double body1 = MathAbs(c1 - o1);
+   double rng1  = (h1 - l1);
+   if(rng1 <= 0) return false;
+   double upWick1 = h1 - MathMax(o1, c1);
+   double dnWick1 = MathMin(o1, c1) - l1;
+
+   if(isBuy)
+   {
+      if(c2 < o2 && c1 > o1 && c1 >= o2 && o1 <= c2) return true;
+      if(body1 <= rng1 * 0.35 && dnWick1 >= rng1 * 0.55 && c1 > o1) return true;
+      if(h2 > h1 && l2 < l1 && iClose(_Symbol, PERIOD_M5, 0) > h1) return true;
+   }
+   else
+   {
+      if(c2 > o2 && c1 < o1 && c1 <= o2 && o1 >= c2) return true;
+      if(body1 <= rng1 * 0.35 && upWick1 >= rng1 * 0.55 && c1 < o1) return true;
+      if(h2 > h1 && l2 < l1 && iClose(_Symbol, PERIOD_M5, 0) < l1) return true;
+   }
+   return false;
+}
+
+//=====================================================================
+// RECHERCHE DU MEILLEUR SIGNAL
+//=====================================================================
+bool FindBestSignal(TradeSignal &sig)
+{
+   sig.valid    = false;
+   sig.priority = SIGNAL_NONE;
+   sig.reason   = "";
+
+   int trend = TrendDirectionM15();
+   if(trend == 0) return false;
+
+   SwingPoint highsM5[], lowsM5[];
+   if(!FindSwings(PERIOD_M5, InpSwingLookback, InpSwingBars, highsM5, lowsM5)) return false;
+
+   double atrM5 = CurrentATRM5();
+   if(atrM5 <= 0) return false;
+
+   double tol   = InpSRProximityPips * gPipSize;
+   double price = (trend > 0) ? symInfo.Ask() : symInfo.Bid();
+   bool wantBuy = (trend > 0);
+
+   // SL élargi: swing opposé + InpATRSLMargin * ATR (défaut 1.5 ATR)
+   double slLevel = 0.0;
+   if(wantBuy)
+   {
+      double refLow = (ArraySize(lowsM5) > 0) ? lowsM5[0].price : price - atrM5 * 2;
+      slLevel = refLow - InpATRSLMargin * atrM5;
+   }
+   else
+   {
+      double refHigh = (ArraySize(highsM5) > 0) ? highsM5[0].price : price + atrM5 * 2;
+      slLevel = refHigh + InpATRSLMargin * atrM5;
+   }
+
+   double slDist = MathAbs(price - slLevel);
+   if(slDist <= 0) return false;
+   double tpLevel = wantBuy ? price + slDist * InpRRRatio : price - slDist * InpRRRatio;
+
+   // 1) Pattern chartiste (prioritaire)
+   bool pattern = false;
+   string pname = "";
+   if(wantBuy)
+   {
+      if(DoubleBottom(lowsM5, tol))              { pattern = true; pname = "DoubleBottom"; }
+      else if(InverseHeadShoulders(lowsM5, tol)) { pattern = true; pname = "InvH&S"; }
+      else if(TriangleAscending(highsM5, lowsM5, tol)) { pattern = true; pname = "TriAsc"; }
+      else if(TriangleSymmetric(highsM5, lowsM5))      { pattern = true; pname = "TriSym"; }
+      else if(FlagBull(highsM5, lowsM5))               { pattern = true; pname = "FlagBull"; }
+   }
+   else
+   {
+      if(DoubleTop(highsM5, tol))                { pattern = true; pname = "DoubleTop"; }
+      else if(HeadShoulders(highsM5, tol))       { pattern = true; pname = "H&S"; }
+      else if(TriangleDescending(highsM5, lowsM5, tol)) { pattern = true; pname = "TriDesc"; }
+      else if(TriangleSymmetric(highsM5, lowsM5))       { pattern = true; pname = "TriSym"; }
+      else if(FlagBear(highsM5, lowsM5))                { pattern = true; pname = "FlagBear"; }
+   }
+
+   if(pattern)
+   {
+      sig.valid = true; sig.isBuy = wantBuy;
+      sig.entry = price; sig.sl = slLevel; sig.tp = tpLevel;
+      sig.priority = SIGNAL_CHARTPATTERN; sig.reason = "Pattern:" + pname;
+      return true;
+   }
+
+   // 2) BOS + retest
+   double bosLvl = 0.0;
+   if(DetectBOSRetest(highsM5, lowsM5, wantBuy, bosLvl, tol))
+   {
+      sig.valid = true; sig.isBuy = wantBuy;
+      sig.entry = price; sig.sl = slLevel; sig.tp = tpLevel;
+      sig.priority = SIGNAL_BOS; sig.reason = "BOS+Retest";
+      return true;
+   }
+
+   // 3) Basic: S/R + trendlines + fibo
+   bool nearSR = wantBuy ? NearHorizontalSupport(price, lowsM5, tol)
+                         : NearHorizontalResistance(price, highsM5, tol);
+   bool nearTL = wantBuy ? NearDynamicSupport(lowsM5, price, tol)
+                         : NearDynamicResistance(highsM5, price, tol);
+
+   double sH = 0, sL = 0; bool sBull = false;
+   bool hasSwing = FindLastSignificantSwing(highsM5, lowsM5, sH, sL, sBull);
+   bool inFib = hasSwing && InFibGoldenZone(price, sH, sL, sBull);
+
+   if(nearSR || nearTL || inFib)
+   {
+      sig.valid = true; sig.isBuy = wantBuy;
+      sig.entry = price; sig.sl = slLevel; sig.tp = tpLevel;
+      sig.priority = SIGNAL_BASIC;
+      sig.reason = (nearSR ? "SR " : "") + (nearTL ? "TL " : "") + (inFib ? "Fib" : "");
+      return true;
+   }
+
+   return false;
+}
+
+//=====================================================================
+// LOT SIZE — risque calculé sur le SOLDE DU COMPTE
+// (ACCOUNT_BALANCE = solde total, indépendant des positions ouvertes)
+//=====================================================================
+double CalcLotSize(double slPrice, double entryPrice)
+{
+   // Solde du compte (fixe, non impacté par les positions en cours)
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskMoney = balance * (InpRiskPercent / 100.0);
+
+   double slDistPrice = MathAbs(entryPrice - slPrice);
+   if(slDistPrice <= 0) return 0.0;
+
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(tickSize <= 0 || tickValue <= 0) return 0.0;
+
+   double moneyPerLotAtSL = (slDistPrice / tickSize) * tickValue;
+   if(moneyPerLotAtSL <= 0) return 0.0;
+
+   double lot = riskMoney / moneyPerLotAtSL;
+
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double stepLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(stepLot <= 0) stepLot = 0.01;
+
+   lot = MathFloor(lot / stepLot) * stepLot;
+   lot = MathMax(minLot, MathMin(maxLot, lot));
+
+   return NormalizeDouble(lot, 2);
+}
+
+//=====================================================================
+// OUVERTURE DU TRADE (avec retry)
+//=====================================================================
+void OpenSignal(const TradeSignal &sig)
+{
+   // Double-check: ne pas ouvrir si déjà une position
+   if(HasOpenPosition()) { Print("Position déjà ouverte, skip"); return; }
+
+   symInfo.RefreshRates();
+   double entry = sig.isBuy ? symInfo.Ask() : symInfo.Bid();
+   double sl    = NormalizeDouble(sig.sl, gDigits);
+
+   double slDist = MathAbs(entry - sl);
+   double tp     = sig.isBuy ? entry + slDist * InpRRRatio
+                             : entry - slDist * InpRRRatio;
+   tp = NormalizeDouble(tp, gDigits);
+
+   double lot = CalcLotSize(sl, entry);
+   if(lot <= 0) { Print("Lot size invalide"); return; }
+
+   long stopsLevelPts = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double minDist = stopsLevelPts * gPoint;
+   if(slDist < minDist) { Print("SL trop proche (stops level)"); return; }
+
+   string comment = StringFormat("PA|%s|P%d", sig.reason, (int)sig.priority);
+
+   bool ok = false;
+   for(int attempt = 1; attempt <= InpMaxRetries && !ok; attempt++)
+   {
+      // Re-check anti double-trade à chaque tentative (race condition)
+      if(HasOpenPosition()) { Print("Position apparue en cours de retry, abort"); return; }
+
+      symInfo.RefreshRates();
+      entry = sig.isBuy ? symInfo.Ask() : symInfo.Bid();
+      entry = NormalizeDouble(entry, gDigits);
+
+      if(sig.isBuy)
+         ok = trade.Buy(lot, _Symbol, entry, sl, tp, comment);
+      else
+         ok = trade.Sell(lot, _Symbol, entry, sl, tp, comment);
+
+      if(ok) break;
+
+      uint ret = trade.ResultRetcode();
+      Print("Tentative ", attempt, " échec retcode=", ret, " ", trade.ResultRetcodeDescription());
+
+      if(ret == TRADE_RETCODE_REQUOTE || ret == TRADE_RETCODE_PRICE_CHANGED ||
+         ret == TRADE_RETCODE_REJECT  || ret == TRADE_RETCODE_PRICE_OFF)
+      {
+         Sleep(200);
+         continue;
+      }
+      break;
+   }
+
+   if(ok)
+      Print("Trade ouvert ticket=", trade.ResultOrder(), " lot=", lot,
+            " entry=", entry, " SL=", sl, " TP=", tp, " reason=", sig.reason);
+}
+
+//=====================================================================
+// SUIVI DU DERNIER TRADE CLÔTURÉ
+//=====================================================================
+void UpdateLastClosedTrade()
+{
+   HistorySelect(TimeCurrent() - 7 * 86400, TimeCurrent() + 86400);
+   int total = HistoryDealsTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      if(ticket <= gLastDealProcessed) break;
+
+      if(HistoryDealGetInteger(ticket, DEAL_MAGIC) != InpMagic) continue;
+      if(HistoryDealGetString(ticket, DEAL_SYMBOL) != _Symbol) continue;
+      if(HistoryDealGetInteger(ticket, DEAL_ENTRY) != DEAL_ENTRY_OUT) continue;
+
+      double profit = HistoryDealGetDouble(ticket, DEAL_PROFIT)
+                    + HistoryDealGetDouble(ticket, DEAL_SWAP)
+                    + HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+
+      gLastTradeProfit = profit;
+      gLastTradeResult = (profit >= 0) ? StringFormat("WIN +%.2f", profit)
+                                       : StringFormat("LOSS %.2f", profit);
+      gLastDealProcessed = ticket;
+      break;
+   }
+}
+
+//=====================================================================
+// AFFICHAGE
+//=====================================================================
+void DisplayInfo()
+{
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
+
+   double openProfitPct = 0.0;
+   string openInfo = "Aucune position";
+   string beStatus = "-";
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      if(!posInfo.SelectByIndex(i)) continue;
+      if(posInfo.Symbol() != _Symbol || posInfo.Magic() != InpMagic) continue;
+
+      double volume    = posInfo.Volume();
+      double priceOpen = posInfo.PriceOpen();
+      double sl        = posInfo.StopLoss();
+
+      double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+      double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+      double engagedMoney = 0.0;
+      if(sl > 0 && tickSize > 0 && tickValue > 0)
+         engagedMoney = (MathAbs(priceOpen - sl) / tickSize) * tickValue * volume;
+
+      double pnl = posInfo.Profit() + posInfo.Swap() + posInfo.Commission();
+      if(engagedMoney > 0) openProfitPct = (pnl / engagedMoney) * 100.0;
+
+      bool isBuy = (posInfo.PositionType() == POSITION_TYPE_BUY);
+      bool beActive = isBuy ? (sl >= priceOpen - gPoint) : (sl <= priceOpen + gPoint);
+      beStatus = beActive ? "ACTIF (SL @ entrée)" : "en attente";
+
+      openInfo = StringFormat("Ticket %I64u %s lot=%.2f PnL=%.2f (%.2f%% engagé)",
+                              posInfo.Ticket(),
+                              isBuy ? "BUY" : "SELL",
+                              volume, pnl, openProfitPct);
+      break;
+   }
+
+   string txt = StringFormat(
+      "=== BCleaner Scalping EA v2 ===\n"
+      "Solde     : %.2f %s\n"
+      "Equity    : %.2f %s\n"
+      "Trade en cours : %s\n"
+      "Profit trade   : %.2f %%\n"
+      "Breakeven      : %s\n"
+      "Dernier trade  : %s\n"
+      "-----------------------------\n"
+      "Spread: %.1f pips | ATR(M5): %.1f pips | Trend M15: %s\n"
+      "News blackout: %s",
+      balance, AccountInfoString(ACCOUNT_CURRENCY),
+      equity,  AccountInfoString(ACCOUNT_CURRENCY),
+      openInfo,
+      openProfitPct,
+      beStatus,
+      gLastTradeResult,
+      (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) * gPoint / gPipSize,
+      CurrentATRM5() / gPipSize,
+      (TrendDirectionM15() > 0 ? "HAUSSIER" : TrendDirectionM15() < 0 ? "BAISSIER" : "NEUTRE"),
+      (IsNewsBlackout() ? "OUI" : "NON")
+   );
+
+   Comment(txt);
+}
+//+------------------------------------------------------------------+
